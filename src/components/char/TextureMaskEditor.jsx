@@ -11,6 +11,7 @@ import { AtlasComponentMappingStore, DEFAULT_COMPONENT_RECTANGLES } from '../../
 import { AtlasComponentTransferService } from '../../lib/characterTextures/AtlasComponentTransferService.js';
 import { TextureRecolorEngine } from '../../lib/characterTextures/TextureRecolorEngine.js';
 import { buildColourMap, buildChangedProtection, applyColourMap } from '../../lib/characterTextures/ColourTransfer.js';
+import { analyzeReferenceRamp, buildRampPreview, deriveReferenceRampPaths } from '../../lib/characterTextures/TextureRampAnalyzer.js';
 
 const textureClassifier = new TextureClassificationService(new AtlasTemplateRegistry());
 const semanticMaskResolver = new SemanticMaskResolver();
@@ -21,6 +22,30 @@ const textureRecolorEngine = new TextureRecolorEngine();
 const SOURCE_RACES = [[1, 'Human'], [2, 'Orc'], [3, 'Dwarf'], [4, 'Night Elf'], [5, 'Undead'], [6, 'Tauren'], [7, 'Gnome'], [8, 'Troll'], [10, 'Blood Elf'], [11, 'Draenei'], [12, 'Worgen (Custom)']];
 const templateWithPolygonOverrides = (template, overrides = {}, customPolygons = [], labelOverrides = {}) => !template ? template : ({ ...template, regions: [...template.regions.map(region => ({ ...region, ...(overrides[region.semantic] ? { polygon: overrides[region.semantic] } : {}), ...(labelOverrides[region.semantic] ? { label: labelOverrides[region.semantic] } : {}) })), ...customPolygons.map(region => ({ ...region, role: 'protected-detail' }))] });
 const pngToImageData = png => new Promise((resolve, reject) => { const image = new Image(); image.onload = () => { const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height; const context = canvas.getContext('2d'); context.drawImage(image, 0, 0); resolve(context.getImageData(0, 0, image.width, image.height)); }; image.onerror = reject; image.src = `data:image/png;base64,${png}`; });
+const imageDataToDataUrl = image => { if (!image) return null; const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height; canvas.getContext('2d').putImageData(image, 0, 0); return canvas.toDataURL('image/png'); };
+const compareImageData = (reference, current) => {
+  if (!reference || !current || reference.width !== current.width || reference.height !== current.height) return null;
+  const diff = new Uint8ClampedArray(reference.data.length);
+  let changedPixels = 0, alphaMismatchPixels = 0, luminanceDelta = 0, rgbDelta = 0, maxLuminanceDelta = 0;
+  for (let offset = 0; offset < reference.data.length; offset += 4) {
+    const referenceLuma = reference.data[offset] * .2126 + reference.data[offset + 1] * .7152 + reference.data[offset + 2] * .0722;
+    const currentLuma = current.data[offset] * .2126 + current.data[offset + 1] * .7152 + current.data[offset + 2] * .0722;
+    const lumaDiff = Math.abs(referenceLuma - currentLuma);
+    const pixelDiff = Math.max(Math.abs(reference.data[offset] - current.data[offset]), Math.abs(reference.data[offset + 1] - current.data[offset + 1]), Math.abs(reference.data[offset + 2] - current.data[offset + 2]));
+    const alphaDiff = Math.abs(reference.data[offset + 3] - current.data[offset + 3]);
+    if (pixelDiff || alphaDiff) changedPixels++;
+    if (alphaDiff) alphaMismatchPixels++;
+    luminanceDelta += lumaDiff;
+    rgbDelta += (Math.abs(reference.data[offset] - current.data[offset]) + Math.abs(reference.data[offset + 1] - current.data[offset + 1]) + Math.abs(reference.data[offset + 2] - current.data[offset + 2])) / 3;
+    maxLuminanceDelta = Math.max(maxLuminanceDelta, lumaDiff);
+    diff[offset] = Math.min(255, Math.round(lumaDiff * 4));
+    diff[offset + 1] = Math.min(255, Math.round(lumaDiff * 1.5));
+    diff[offset + 2] = 0;
+    diff[offset + 3] = 255;
+  }
+  const pixels = reference.width * reference.height;
+  return { image: new ImageData(diff, reference.width, reference.height), changedPixels, alphaMismatchPixels, meanLuminanceDelta: luminanceDelta / pixels, meanRgbDelta: rgbDelta / pixels, maxLuminanceDelta };
+};
 const pointSegmentDistance = (point, start, end) => { const dx=end[0]-start[0], dy=end[1]-start[1], length=dx*dx+dy*dy; const t=length ? Math.max(0, Math.min(1, ((point[0]-start[0])*dx+(point[1]-start[1])*dy)/length)) : 0; return Math.hypot(point[0]-(start[0]+t*dx), point[1]-(start[1]+t*dy)); };
 const pointInPolygon = (point, polygon) => polygon.reduce((inside, vertex, index) => { const previous = polygon[(index + polygon.length - 1) % polygon.length]; return ((vertex[1] > point[1]) !== (previous[1] > point[1]) && point[0] < (previous[0] - vertex[0]) * (point[1] - vertex[1]) / (previous[1] - vertex[1]) + vertex[0]) ? !inside : inside; }, false);
 const filterDisabledPolygonProtection = (mask, template, polygonVisibility, width, height) => {
@@ -116,6 +141,23 @@ function hslToRgb(h, s, l) {
   ];
 }
 
+function rgbLuminance(r, g, b) {
+  return (r * .2126 + g * .7152 + b * .0722) / 255;
+}
+
+function hslToRgbAtLuminance(h, s, targetLuminance) {
+  let low = 0;
+  let high = 1;
+  const luminance = Math.max(0, Math.min(1, targetLuminance));
+  for (let iteration = 0; iteration < 16; iteration++) {
+    const lightness = (low + high) / 2;
+    const rgb = hslToRgb(h, s, lightness);
+    if (rgbLuminance(...rgb) < luminance) low = lightness;
+    else high = lightness;
+  }
+  return hslToRgb(h, s, (low + high) / 2);
+}
+
 function hexToHsl(hex) {
   const v = parseInt(hex.slice(1), 16);
   return rgbToHsl((v >> 16) & 255, (v >> 8) & 255, v & 255);
@@ -193,26 +235,15 @@ function remapImageWithPalette(image, palette, protectedMask = null, { paletteIn
   const low = sourceRange.low;
   const high = sourceRange.high;
   const lightnessRange = Math.max(.01, high - low), out = new Uint8ClampedArray(image.data);
-  const sourceLuminance = localLuminance(image);
   for (let i = 0; i < image.width * image.height; i++) {
     const o = i * 4;
     if (image.data[o + 3] <= 12 || protectedMask?.[i]) continue;
     const [originalHue, originalSaturation, lightness] = rgbToHsl(image.data[o], image.data[o + 1], image.data[o + 2]);
-    // A continuous ramp is important for fur. Picking one of the 24 analysis
-    // samples made every subtle source shade collapse into visible bands.
-    const [paletteHue, paletteSaturation, paletteLightness] = blendPalette(palette, (lightness - low) / lightnessRange);
-    // The palette chooses the new overall colour ramp. Keep the difference
-    // between this pixel and its local neighbourhood from the Worgen source:
-    // those tiny variations are the painted fur strands and should not turn
-    // into one flat colour on the model.
+    const [paletteHue, paletteSaturation] = blendPalette(palette, (lightness - low) / lightnessRange);
     const hueDelta = ((paletteHue - originalHue + 540) % 360) - 180;
     const hue = (originalHue + hueDelta * paletteInfluence + 360) % 360;
     const saturation = originalSaturation + (paletteSaturation - originalSaturation) * paletteInfluence;
-    let textureDetail = (sourceLuminance.values[i] - sourceLuminance.average[i]) * textureDetailStrength;
-    if (textureDetail < 0) textureDetail *= shadowDepth;
-    const baseLightness = lightness + (paletteLightness - lightness) * paletteInfluence;
-    const sourceLightness = Math.max(0, Math.min(1, baseLightness + textureDetail));
-    const [r, g, b] = hslToRgb(hue, saturation, sourceLightness);
+    const [r, g, b] = hslToRgbAtLuminance(hue, saturation, rgbLuminance(image.data[o], image.data[o + 1], image.data[o + 2]));
     out[o] = r; out[o + 1] = g; out[o + 2] = b;
   }
   return new ImageData(out, image.width, image.height);
@@ -369,6 +400,25 @@ function buildPassCoverage(passes, width, height) {
   return coverage;
 }
 
+function buildManualDarkOverrideMask({ committedPasses = [], activeMask = null, activeTargetColor = null, palettePasses = [], width, height }) {
+  const length = width * height;
+  const override = new Uint8Array(length);
+  const isDarkTarget = color => {
+    const value = String(color || '').replace(/^#/, '');
+    if (!/^[0-9a-f]{6}$/i.test(value)) return false;
+    const channels = [0, 2, 4].map(offset => parseInt(value.slice(offset, offset + 2), 16));
+    return Math.max(...channels) <= 40;
+  };
+  const addPass = pass => {
+    if (!isDarkTarget(pass?.targetColor) || !pass?.mask || pass.mask.length !== length) return;
+    for (let index = 0; index < length; index++) if (pass.mask[index] > 0) override[index] = 255;
+  };
+  committedPasses.forEach(addPass);
+  addPass({ mask: activeMask, targetColor: activeTargetColor });
+  palettePasses.forEach(addPass);
+  return override.some(Boolean) ? override : null;
+}
+
 function projectPassCoverage(passes, sourceWidth, sourceHeight, rect, targetWidth, targetHeight) {
   if (!rect || !passes?.length) return null;
   const coverage = new Uint8Array(targetWidth * targetHeight);
@@ -491,9 +541,26 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
   const [selectedVertex, setSelectedVertex] = useState(null);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [compareBusy, setCompareBusy] = useState(false);
+  const [compareError, setCompareError] = useState(null);
+  const [compareResult, setCompareResult] = useState(null);
+  const [rampBusy, setRampBusy] = useState(false);
+  const [rampError, setRampError] = useState(null);
+  const [rampResult, setRampResult] = useState(null);
+  const [rampPreviewBusy, setRampPreviewBusy] = useState(false);
+  const [rampPreviewError, setRampPreviewError] = useState(null);
+  const [rampPreviewResult, setRampPreviewResult] = useState(null);
+  // A ramp preview has an explicit target colour. Keep it stable while the
+  // user paints afterwards; the palette-brush colour is a painting choice,
+  // not a new ramp target.
+  const [rampTargetColor, setRampTargetColor] = useState(null);
   // An existing staged colour is a closed editing session: its output BLPs
   // are the working source. MPQ recovery is only for creating a new set.
   const isStagedUpdate = preferOutput && saveMode === 'update';
+  const semanticTextureType = texturePartType === 'hair' ? 'hair-component'
+    : texturePartType === 'face' || texturePartType === 'face-group' ? 'face-component'
+    : texturePartType;
+  const semanticTemplateMatchesActiveTexture = template => template?.match?.textureType === semanticTextureType;
   const markSkinEdited = useCallback(() => {
     if (texturePartType === 'skin-atlas') {
       linkedFaceSyncRevisionRef.current += 1;
@@ -512,6 +579,125 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     // for the next save, but stop treating the old operations as active work.
     restoreModeRef.current = false;
   }, []);
+
+  const compareWithOriginal = useCallback(async () => {
+    const canvas = canvasRef.current;
+    const current = canvas ? canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height) : null;
+    const referencePath = sourceBlpPath || blpPath;
+    if (!current || !referencePath) {
+      setCompareError('No active texture is available for comparison.');
+      setCompareResult(null);
+      return;
+    }
+    setCompareBusy(true);
+    setCompareError(null);
+    try {
+      const result = await window.azeroth.dbc.readBlpTexture(dataPath, referencePath, modelVariantArchivePath);
+      if (!result?.success || !result.png) throw new Error(result?.error || 'The original Blizzard texture could not be loaded.');
+      const reference = await pngToImageData(result.png);
+      const metrics = compareImageData(reference, current);
+      if (!metrics) throw new Error('The original and current textures have different dimensions.');
+      setCompareResult({
+        referencePath,
+        referenceUrl: imageDataToDataUrl(reference),
+        currentUrl: imageDataToDataUrl(current),
+        diffUrl: imageDataToDataUrl(metrics.image),
+        metrics,
+      });
+    } catch (compareException) {
+      setCompareResult(null);
+      setCompareError(compareException.message || 'Texture comparison failed.');
+    } finally {
+      setCompareBusy(false);
+    }
+  }, [dataPath, blpPath, sourceBlpPath, modelVariantArchivePath]);
+
+  const analyzeOriginalRamp = useCallback(async () => {
+    const referencePath = sourceBlpPath || blpPath;
+    const referencePaths = deriveReferenceRampPaths(referencePath);
+    if (!referencePaths.length) {
+      setRampError('This texture path has no colour-index suffix to analyse.');
+      setRampResult(null);
+      return;
+    }
+    setRampBusy(true);
+    setRampError(null);
+    try {
+      const entries = await Promise.all(referencePaths.map(async (path, colorIndex) => {
+        const result = await window.azeroth.dbc.readBlpTexture(dataPath, path, modelVariantArchivePath);
+        if (!result?.success || !result.png) throw new Error(result?.error || `Could not load ramp colour ${colorIndex}.`);
+        return { colorIndex, path, imageData: await pngToImageData(result.png) };
+      }));
+      setRampResult({ referencePath, referenceImageData: cloneImageDataValue(entries[0].imageData), ...analyzeReferenceRamp(entries) });
+      setRampPreviewResult(null);
+      setRampTargetColor(null);
+    } catch (rampException) {
+      setRampResult(null);
+      setRampError(rampException.message || 'Reference ramp analysis failed.');
+    } finally {
+      setRampBusy(false);
+    }
+  }, [dataPath, blpPath, sourceBlpPath, modelVariantArchivePath]);
+
+  const previewReferenceRamp = useCallback(() => {
+    const canvas = canvasRef.current;
+    const reference = rampResult?.referenceImageData;
+    if (!canvas || !reference) {
+      setRampPreviewError('Analyse the original ramp first.');
+      setRampPreviewResult(null);
+      return;
+    }
+    setRampPreviewBusy(true);
+    setRampPreviewError(null);
+    try {
+      const context = canvas.getContext('2d');
+      const current = context?.getImageData(0, 0, canvas.width, canvas.height);
+      if (!current) throw new Error('The current editor texture is not available.');
+      const targetColour = rampTargetColor || (tool === 'palette' ? paletteBrushColor : targetColor);
+      if (rampTargetColor !== targetColour) setRampTargetColor(targetColour);
+      const activeMask = !paletteBaked && strengthRef.current?.length === current.width * current.height
+        ? Uint8Array.from(strengthRef.current, value => Math.round(value * 255))
+        : null;
+      const palettePasses = buildPaletteBrushPasses(
+        paletteBrushPixelsRef.current,
+        paletteBrushAmountsRef.current,
+        paletteBrushColors,
+        current.width,
+        current.height,
+        componentMappings,
+      );
+      const manualOverrideMask = buildManualDarkOverrideMask({
+        committedPasses,
+        activeMask,
+        activeTargetColor: targetColor,
+        palettePasses,
+        width: current.width,
+        height: current.height,
+      });
+      const proposed = buildRampPreview({
+        current,
+        reference,
+        targetColour,
+        protectedMask: respectProtection ? protectedRef.current : null,
+        overrideMask: manualOverrideMask,
+      });
+      const metrics = compareImageData(current, proposed);
+      if (!metrics) throw new Error('The ramp preview has different dimensions than the current texture.');
+      setRampPreviewResult({
+        targetColour,
+        currentUrl: imageDataToDataUrl(current),
+        previewUrl: imageDataToDataUrl(proposed),
+        diffUrl: imageDataToDataUrl(metrics.image),
+        metrics,
+        manualOverridePixels: manualOverrideMask?.reduce((count, value) => count + (value ? 1 : 0), 0) || 0,
+      });
+    } catch (previewException) {
+      setRampPreviewResult(null);
+      setRampPreviewError(previewException.message || 'Ramp preview failed.');
+    } finally {
+      setRampPreviewBusy(false);
+    }
+  }, [rampResult, rampTargetColor, paletteBrushColor, targetColor, tool, respectProtection, paletteBaked, paletteBrushColors, componentMappings, committedPasses]);
 
   const previewFaceFlags = initialTargetFlags === 5 ? 5 : 1;
   const previewFaces = useMemo(() => characterRecords.filter(row => row.race === race && row.sex === gender && row.baseSection === 1 && row.colorIndex === colorIndex && row.flags === previewFaceFlags), [characterRecords, race, gender, colorIndex, previewFaceFlags]);
@@ -628,8 +814,23 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     restoredFinalRef.current = null;
     setLoading(true);
     setError(null);
+    setCompareError(null);
+    setCompareResult(null);
+    setRampError(null);
+    setRampResult(null);
+    setRampTargetColor(null);
+    setRampPreviewError(null);
+    setRampPreviewResult(null);
     setSemanticAnalysis(null);
     setSemanticMasks(null);
+    setPolygonOverrides({});
+    setCustomPolygons([]);
+    setLabelOverrides({});
+    setPolygonVisibility({});
+    setPolygonSemantic('');
+    setPolygonEdit(false);
+    setSelectedVertex(null);
+    protectedRef.current = null;
     setPalettePreview(null);
     // A transfer belongs to the currently loaded atlas. Clear the previous
     // part's preview transform before restoring a new staged snapshot.
@@ -718,7 +919,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
             baseRef.current = ctx.getImageData(0, 0, img.width, img.height);
           }
         }
-        if (staged?.rgba?.width === img.width && staged.rgba.height === img.height) {
+        if (staged?.dirty && staged?.rgba?.width === img.width && staged.rgba.height === img.height) {
           restoreModeRef.current = true;
           restoredFinalRef.current = { snapshot: staged };
           setLoadedFromOutput(true);
@@ -792,9 +993,19 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
         }
         dimsRef.current = { w: img.width, h: img.height };
         setTextureSize({ width: img.width, height: img.height });
-        const analysis = textureClassifier.classify({ path: loadPath, width: img.width, height: img.height, rgba: new Uint8Array(baseRef.current.data), textureType: texturePartType });
-        const saved = analysis.template ? templateCorrectionStore.list(analysis.template.id, analysis.template.version).find(c => c.width === img.width && c.height === img.height && c.protectedMask) : null;
-        const savedPolygons = staged?.polygonOverrides || saved?.polygonOverrides || {}, savedCustomPolygons = staged?.customPolygons || saved?.customPolygons || [], savedLabels = staged?.labelOverrides || saved?.labelOverrides || {};
+        const analysis = textureClassifier.classify({ path: loadPath, width: img.width, height: img.height, rgba: new Uint8Array(baseRef.current.data), textureType: semanticTextureType });
+        const textureProfile = templateCorrectionStore.getTextureProfile(normalizeTexturePath(blpPath));
+        // Legacy template corrections remain a Skin-only fallback so existing
+        // Skin zones (including user-created regions such as ears) survive the
+        // migration without leaking into Skin Extra or Hair.
+        const legacySkinProfile = texturePartType === 'skin-atlas' && analysis.template
+          ? templateCorrectionStore.list(analysis.template.id, analysis.template.version).find(c => c.width === img.width && c.height === img.height && c.protectedMask)
+          : null;
+        const saved = textureProfile || legacySkinProfile;
+        const savedPolygons = staged?.polygonOverrides ?? saved?.polygonOverrides ?? {};
+        const savedCustomPolygons = staged?.customPolygons ?? saved?.customPolygons ?? [];
+        const savedLabels = staged?.labelOverrides ?? saved?.labelOverrides ?? {};
+        const savedVisibility = staged?.polygonVisibility ?? saved?.polygonVisibility ?? {};
         templateBaseRef.current = analysis.template;
         analysis.template = templateWithPolygonOverrides(analysis.template, savedPolygons, savedCustomPolygons, savedLabels);
         const resolved = analysis.template ? semanticMaskResolver.resolve({ template: analysis.template, rgba: new Uint8Array(baseRef.current.data), width: img.width, height: img.height }) : null;
@@ -804,12 +1015,17 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
           if (correctionMask.length === protectedRef.current.length) for (let i = 0; i < correctionMask.length; i++) protectedRef.current[i] ||= correctionMask[i];
         }
         if (staged?.protected?.length === protectedRef.current.length) protectedRef.current = Uint8Array.from(staged.protected);
+        else if (textureProfile?.protectedMask) {
+          const profileMask = base64ToBytes(textureProfile.protectedMask);
+          if (profileMask.length === protectedRef.current.length) protectedRef.current = profileMask;
+        }
         setReusedCorrection(!!saved);
         setSemanticAnalysis(analysis);
         setSemanticMasks(resolved?.masks || null);
         setPolygonOverrides(savedPolygons);
         setCustomPolygons(savedCustomPolygons);
         setLabelOverrides(savedLabels);
+        setPolygonVisibility(savedVisibility);
         setPolygonSemantic(analysis.template?.regions?.find(region => region.role === 'protected-detail' && region.polygon)?.semantic || '');
         const options = [...new Map((analysis.template?.regions || []).filter(region => region.editorVisible).map(region => [region.semantic, region.label || region.semantic])).entries()];
         setSemanticOptions(options);
@@ -822,7 +1038,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
       img.src = `data:image/png;base64,${res.png}`;
     }).catch(e => { if (!cancelled) { setError(e.message); setLoading(false); } });
     return () => { cancelled = true; };
-  }, [dataPath, blpPath, sourceBlpPath, importedBlpPath, texturePartType, modelVariantArchivePath, isStagedUpdate]);
+  }, [dataPath, blpPath, sourceBlpPath, importedBlpPath, texturePartType, semanticTextureType, modelVariantArchivePath, isStagedUpdate]);
 
   const openExportedBlp = async () => {
     const filePath = await window.azeroth.dialog.openFile({ title: 'Open exported BLP', filters: [{ name: 'BLP textures', extensions: ['blp'] }] });
@@ -907,11 +1123,14 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
         overlayCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
       }
       if (showProtection) {
-        const candidates = (templateOverride || semanticAnalysis?.template)?.regions?.filter(region => region.polygon && polygonVisibility[region.semantic] !== false) || [];
+        const candidateTemplate = semanticTemplateMatchesActiveTexture(templateOverride)
+          ? templateOverride
+          : semanticTemplateMatchesActiveTexture(semanticAnalysis?.template) ? semanticAnalysis.template : null;
+        const candidates = candidateTemplate?.regions?.filter(region => region.polygon && polygonVisibility[region.semantic] !== false) || [];
         for (const candidate of candidates) drawSemanticPolygonOverlay(overlayCtx, candidate, w, h, selectedVertex);
         overlayCtx.shadowBlur = 0;
       }
-      if (showComponentMappings && semanticAnalysis?.template?.match?.textureType === 'skin-atlas') {
+      if (showComponentMappings && semanticTemplateMatchesActiveTexture(semanticAnalysis?.template) && semanticAnalysis?.template?.match?.textureType === 'skin-atlas') {
         overlayCtx.save(); overlayCtx.setLineDash([3, 2]); overlayCtx.lineWidth = .75; overlayCtx.font = '9px sans-serif';
         for (const [name, rect] of Object.entries(componentMappings)) {
           overlayCtx.strokeStyle = '#ffcb5b'; overlayCtx.strokeRect(rect.x * w, rect.y * h, rect.width * w, rect.height * h);
@@ -955,6 +1174,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     const { w, h } = dimsRef.current;
     const strengthArr = strengthRef.current;
     const protectedArr = protectedRef.current;
+    const activeTemplate = semanticTemplateMatchesActiveTexture(semanticAnalysis?.template) ? semanticAnalysis.template : null;
     if (!strengthArr) return;
     // Auto-fill / learned colour maps use a full-mask baked baseline. The
     // first manual stroke must turn that result into a normal editable base,
@@ -984,7 +1204,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
         // Keep direct painting in sync with the layer visibility toggles. The
         // cached pixel mask already honours them, but this polygon hit-test is
         // also needed before that cache has been rebuilt.
-        const protectedByLayer = semanticAnalysis?.template?.regions?.some(region => (
+        const protectedByLayer = activeTemplate?.regions?.some(region => (
           region.role === 'protected-detail'
           && region.polygon
           && polygonVisibility[region.semantic] !== false
@@ -1020,7 +1240,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     repaint();
     markSkinEdited();
     bumpWorkspace();
-  }, [beginWorkingEdit, brushSize, brushSoft, brushShape, tool, paletteBrushColorIndex, respectProtection, semanticAnalysis, polygonVisibility, repaint, paletteBaked, markSkinEdited, bumpWorkspace]);
+  }, [beginWorkingEdit, brushSize, brushSoft, brushShape, tool, paletteBrushColorIndex, respectProtection, semanticAnalysis, polygonVisibility, repaint, paletteBaked, markSkinEdited, bumpWorkspace, texturePartType]);
 
   const canvasToImageCoords = (e) => {
     const cvs = canvasRef.current;
@@ -1312,6 +1532,25 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     return passes.length ? { passes: cloneTransferPasses(passes), width, height } : null;
   };
 
+  const persistActiveProtectionProfile = (profilePath = blpPath) => {
+    if (!profilePath || !protectedRef.current || !['skin-atlas', 'skin-extra', 'hair'].includes(texturePartType)) return null;
+    const { w, h } = dimsRef.current;
+    const effectiveProtectedMask = filterDisabledPolygonProtection(protectedRef.current, semanticAnalysis?.template, polygonVisibility, w, h);
+    return templateCorrectionStore.saveTextureProfile({
+      texturePath: normalizeTexturePath(profilePath),
+      templateId: semanticAnalysis?.template?.id || null,
+      templateVersion: semanticAnalysis?.template?.version || null,
+      width: w,
+      height: h,
+      protectedMask: bytesToBase64(effectiveProtectedMask || protectedRef.current),
+      semantic: 'protected-details',
+      polygonOverrides: JSON.parse(JSON.stringify(polygonOverrides)),
+      customPolygons: JSON.parse(JSON.stringify(customPolygons)),
+      labelOverrides: JSON.parse(JSON.stringify(labelOverrides)),
+      polygonVisibility: JSON.parse(JSON.stringify(polygonVisibility)),
+    });
+  };
+
   const stageCurrentTexturePart = () => {
     if (texturePartType === 'face' || texturePartType === 'face-group') {
       return stagedPartsRef.current.get(normalizeTexturePath(blpPath)) || null;
@@ -1376,6 +1615,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
           polygonOverrides: JSON.parse(JSON.stringify(polygonOverrides)),
           customPolygons: JSON.parse(JSON.stringify(customPolygons)),
           labelOverrides: JSON.parse(JSON.stringify(labelOverrides)),
+          polygonVisibility: JSON.parse(JSON.stringify(polygonVisibility)),
           transfer: null,
         };
         stagedPartsRef.current.set(normalizeTexturePath(part.path), snapshot);
@@ -1423,9 +1663,11 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
       polygonOverrides: JSON.parse(JSON.stringify(polygonOverrides)),
       customPolygons: JSON.parse(JSON.stringify(customPolygons)),
       labelOverrides: JSON.parse(JSON.stringify(labelOverrides)),
+      polygonVisibility: JSON.parse(JSON.stringify(polygonVisibility)),
       transfer,
     };
     stagedPartsRef.current.set(sessionKey, snapshot);
+    persistActiveProtectionProfile();
     if (texturePartType === 'skin-atlas') setStagedAtlasPreview({ path: blpPath, rgba: snapshot.rgba, transfer, palette: palettePreview });
     setStagedPreviewRevision(value => value + 1);
     bumpWorkspace();
@@ -1819,7 +2061,9 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
       const protectedMask = respectProtection ? protectedRef.current : null;
       paletteOriginalRef.current = new ImageData(new Uint8ClampedArray(base.data), base.width, base.height);
       extraColourMapRef.current = colourMap;
-      baseRef.current = applyColourMap(base, colourMap, protectedMask, extraBrightnessMatch, extraPaletteSmoothness);
+      // Skin is the colour reference; Skin Extra keeps its own source depth.
+      setExtraBrightnessMatch(0);
+      baseRef.current = applyColourMap(base, colourMap, protectedMask, 0, extraPaletteSmoothness);
       for (let i = 0; i < strengthRef.current.length; i++) {
         strengthRef.current[i] = base.data[i * 4 + 3] > 12 && !protectedMask?.[i] ? 1 : 0;
       }
@@ -1928,7 +2172,12 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
 
   const changeTargetColor = nextColor => {
     beginWorkingEdit();
-    if (nextColor === targetColor || !canvasRef.current || !baseRef.current || !strengthRef.current) { setTargetColor(nextColor); return; }
+    if (nextColor === targetColor || !canvasRef.current || !baseRef.current || !strengthRef.current) {
+      setTool('paint');
+      setTargetColor(nextColor);
+      setRampTargetColor(nextColor);
+      return;
+    }
     // Flatten the current colour pass into the temporary working base before a
     // new colour starts. Source BLPs remain untouched until explicit export.
     const { w, h } = dimsRef.current;
@@ -1946,7 +2195,12 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     }
     paletteBrushPixelsRef.current?.fill(-1);
     paletteBrushAmountsRef.current?.fill(0);
+    // Source-ramp swatches select the normal recolour target. Do not leave
+    // the palette-brush tool active, otherwise previewReferenceRamp() would
+    // keep using the previous discrete brush colour instead of nextColor.
+    setTool('paint');
     setTargetColor(nextColor);
+    setRampTargetColor(nextColor);
     markSkinEdited();
   };
 
@@ -2155,16 +2409,12 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
       // still needs the original client BLP header/compression source.
       const res = await window.azeroth.dbc.writeBlpTextureEdit(dataPath, writeSourceBlpPath || sourceBlpPath || blpPath, editedRgbaBase64, maskBase64, outRelPath, true, false, modelVariantArchivePath);
       if (res?.success) {
+        // A new colour set can replace the active source path with a new
+        // staged/output path. Keep the same profile attached to that exact
+        // path so reopening the saved texture restores its own layers.
+        persistActiveProtectionProfile(res.path);
         const effectiveProtectedMask = filterDisabledPolygonProtection(protectedRef.current, semanticAnalysis?.template, polygonVisibility, w, h);
-        if (saveAsTemplateCorrection && semanticAnalysis?.template && effectiveProtectedMask) {
-          templateCorrectionStore.save({
-            id: `${semanticAnalysis.template.id}:protected-details`, templateId: semanticAnalysis.template.id, templateVersion: semanticAnalysis.template.version,
-            width: w, height: h, protectedMask: bytesToBase64(effectiveProtectedMask), semantic: 'protected-details',
-            polygonOverrides,
-            customPolygons,
-            labelOverrides,
-          });
-        }
+        if (saveAsTemplateCorrection && semanticAnalysis?.template && effectiveProtectedMask) persistActiveProtectionProfile();
         const palettePasses = buildPaletteBrushPasses(paletteBrushPixelsRef.current, paletteBrushAmountsRef.current, paletteBrushColors, w, h, componentMappings);
         const activePass = { mask: Uint8Array.from(strengthRef.current, value => Math.round(value * 255)), targetColor, strength, mappings: componentMappings };
         const paletteMode = !!(hasPaletteBaked || hasPaletteBrush);
@@ -2224,13 +2474,8 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
 
   const saveTemplateProtection = () => {
     if (!semanticAnalysis?.template || !protectedRef.current) return;
-    const { w, h } = dimsRef.current;
-    const effectiveProtectedMask = filterDisabledPolygonProtection(protectedRef.current, semanticAnalysis.template, polygonVisibility, w, h);
-    templateCorrectionStore.save({
-      id: `${semanticAnalysis.template.id}:protected-details`, templateId: semanticAnalysis.template.id, templateVersion: semanticAnalysis.template.version,
-      width: w, height: h, protectedMask: bytesToBase64(effectiveProtectedMask), semantic: 'protected-details', polygonOverrides, customPolygons, labelOverrides,
-    });
-    setReusedCorrection(true); setTemplateSaveMsg('Protection and polygons saved for this template.');
+    persistActiveProtectionProfile();
+    setReusedCorrection(true); setTemplateSaveMsg('Protection and polygons saved for this texture.');
     setTimeout(() => setTemplateSaveMsg(null), 2500);
   };
 
@@ -2310,6 +2555,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
     });
     setWorkspaceTiles(tiles);
   }, [workspaceParts, blpPath, texturePartType, previewRgba, stagedPreviewRevision, workspaceRevision]);
+  const activeSemanticTemplate = semanticTemplateMatchesActiveTexture(semanticAnalysis?.template) ? semanticAnalysis.template : null;
   const liveCanvas = <div className="tme-live-canvas-viewport"><div className={`tme-canvas-stack ${polygonEdit ? 'polygon-editing' : ''}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}><canvas ref={canvasRef} className={`tme-canvas ${tool === 'eyedropper' ? 'tme-canvas-eyedropper' : ''}`} onContextMenu={e => e.preventDefault()} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerLeave={onPointerLeave} /><canvas ref={protectionOverlayRef} className="tme-protection-overlay" />{brushCursor && !polygonEdit && tool !== 'eyedropper' && <div className={`tme-brush-cursor ${tool}${brushSoft ? ' soft' : ''}${brushShape === 'square' ? ' square' : ''}`} style={{ left: `${brushCursor.left}%`, top: `${brushCursor.top}%`, width: `${brushCursor.width}%`, height: `${brushCursor.height}%` }} />}</div></div>;
   return (
     <div className="tme-overlay" onClick={onClose}>
@@ -2330,13 +2576,77 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
             <aside className="tme-left-panel">
               <h4>Layers</h4>
               {textureParts.length > 1 && <div className="tme-workspace-summary"><strong>Unified texture workspace</strong><span>{workspaceParts.length} linked texture tiles</span><span>Click a tile to edit it. Skin transfers to Faces only; Skin Extra and Hair stay manual.</span></div>}
+              <div className="tme-compare-card">
+                <strong>Original reference check</strong>
+                <span>Compare the current staged/editor pixels with the Blizzard source. This is read-only and does not create a texture or ColorIndex.</span>
+                <button className="tme-tool-btn" type="button" onClick={compareWithOriginal} disabled={compareBusy || loading}>
+                  {compareBusy ? <><Loader2 size={13} className="cc-spin" /> Comparing…</> : 'Compare with original'}
+                </button>
+                {compareError && <span className="tme-compare-error">{compareError}</span>}
+                {compareResult && <>
+                  <div className="tme-compare-previews">
+                    <figure><img src={compareResult.referenceUrl} alt="Original texture" /><figcaption>Original</figcaption></figure>
+                    <figure><img src={compareResult.currentUrl} alt="Current texture" /><figcaption>Current</figcaption></figure>
+                    <figure><img src={compareResult.diffUrl} alt="Grayscale difference" /><figcaption>Gray diff ×4</figcaption></figure>
+                  </div>
+                  <div className="tme-compare-metrics">
+                    <span>Mean gray Δ: {compareResult.metrics.meanLuminanceDelta.toFixed(2)}</span>
+                    <span>Max gray Δ: {compareResult.metrics.maxLuminanceDelta.toFixed(2)}</span>
+                    <span>Mean RGB Δ: {compareResult.metrics.meanRgbDelta.toFixed(2)}</span>
+                    <span>Changed pixels: {compareResult.metrics.changedPixels.toLocaleString()}</span>
+                    <span>Alpha mismatches: {compareResult.metrics.alphaMismatchPixels.toLocaleString()}</span>
+                  </div>
+                  <span className="tme-compare-path" title={compareResult.referencePath}>Reference: {compareResult.referencePath}</span>
+                </>}
+              </div>
+              <div className="tme-compare-card">
+                <strong>Reference colour ramp</strong>
+                <span>Reads the original colour variants for this texture family and measures whether their luminance structure can be reused. Read-only; it does not create BLPs or ColorIndex rows.</span>
+                <button className="tme-tool-btn" type="button" onClick={analyzeOriginalRamp} disabled={rampBusy || loading}>
+                  {rampBusy ? <><Loader2 size={13} className="cc-spin" /> Analysing ramp…</> : 'Analyse original ramp'}
+                </button>
+                {rampError && <span className="tme-compare-error">{rampError}</span>}
+                {rampResult && <>
+                  <span>{rampResult.width} × {rampResult.height}px · {rampResult.variants.length} variants · reference Color {rampResult.variants[0]?.colorIndex}</span>
+                  <div className="tme-ramp-metrics">
+                    {rampResult.variants.map(variant => <span key={variant.colorIndex}>Color {variant.colorIndex}: μ {variant.stats.meanLuma.toFixed(1)} · σ {variant.stats.stdLuma.toFixed(1)} · {variant.stats.uniqueColours.toLocaleString()} RGB colours</span>)}
+                    {rampResult.comparisons.map(comparison => <span key={comparison.colorIndex}>0 → {comparison.colorIndex}: corr {(comparison.correlation * 100).toFixed(1)}% · slope {comparison.slope.toFixed(2)} · RMSE {comparison.rmse.toFixed(1)}</span>)}
+                  </div>
+                  <span className="tme-compare-path" title={rampResult.referencePath}>Ramp: {rampResult.referencePath.replace(/_\d{2}(?=(_Extra)?\.blp$)/i, '_00–04')}</span>
+                </>}
+              </div>
+              <div className="tme-compare-card">
+                <strong>Temporary ramp transfer preview</strong>
+                <span>Shows a proposed ramp recolour on a copy of the current editor pixels. It preserves alpha, protected pixels and explicit dark manual paint, and never changes the canvas, staged state, output BLPs or ColorIndex.</span>
+                <button className="tme-tool-btn" type="button" onClick={previewReferenceRamp} disabled={rampPreviewBusy || loading || !rampResult}>
+                  {rampPreviewBusy ? <><Loader2 size={13} className="cc-spin" /> Building preview…</> : 'Preview ramp transfer'}
+                </button>
+                {!rampResult && <span>Analyse the original ramp first.</span>}
+                {rampPreviewError && <span className="tme-compare-error">{rampPreviewError}</span>}
+                {rampPreviewResult && <>
+                  <span>Target colour: {rampPreviewResult.targetColour} · source: original ramp Color 0 luminance</span>
+                  <div className="tme-compare-previews">
+                    <figure><img src={rampPreviewResult.currentUrl} alt="Current editor texture" /><figcaption>Current</figcaption></figure>
+                    <figure><img src={rampPreviewResult.previewUrl} alt="Ramp transfer preview" /><figcaption>Ramp preview</figcaption></figure>
+                    <figure><img src={rampPreviewResult.diffUrl} alt="Ramp preview change" /><figcaption>Change ×4</figcaption></figure>
+                  </div>
+                  <div className="tme-compare-metrics">
+                    <span>Preview gray Δ: {rampPreviewResult.metrics.meanLuminanceDelta.toFixed(2)}</span>
+                    <span>Preview RGB Δ: {rampPreviewResult.metrics.meanRgbDelta.toFixed(2)}</span>
+                    <span>Changed pixels: {rampPreviewResult.metrics.changedPixels.toLocaleString()}</span>
+                    <span>Alpha mismatches: {rampPreviewResult.metrics.alphaMismatchPixels.toLocaleString()}</span>
+                    {rampPreviewResult.manualOverridePixels > 0 && <span>Preserved dark manual paint: {rampPreviewResult.manualOverridePixels.toLocaleString()} pixels</span>}
+                  </div>
+                  <button className="tme-tool-btn" type="button" onClick={() => setRampPreviewResult(null)}>Clear preview</button>
+                </>}
+              </div>
               {texturePartType === 'skin-extra' && sourceColorIndex != null && <div className="tme-analysis"><strong>Linked colour transform</strong><span>Base Color {sourceColorIndex} → Color {colorIndex}</span><span>Editing original Extra, exporting to the linked output set.</span></div>}
               {semanticAnalysis && <>
                 <div className="tme-analysis"><strong>Semantic analysis: {semanticAnalysis.status === 'ready' ? 'ready' : semanticAnalysis.status === 'review' ? 'review' : 'manual'}</strong><span>{Math.round((semanticAnalysis.confidence?.total ?? 0) * 100)}% · {semanticAnalysis.template?.id || 'no template'}</span>{reusedCorrection && <span>Saved correction applied</span>}</div>
-                {semanticAnalysis?.template?.match?.textureType === 'skin-atlas' && <details className="tme-collapsible"><summary>Component mappings</summary><select value={mappingComponent} onChange={e => setMappingComponent(e.target.value)}>{Object.keys(componentMappings).map(name => <option key={name}>{name}</option>)}</select>{['x','y','width','height'].map(key => <label className="tme-field" key={key}>{key}<input type="number" min="0" max="1" step="0.005" value={componentMappings[mappingComponent]?.[key] ?? 0} onChange={e => setComponentMappings(current => ({ ...current, [mappingComponent]: { ...current[mappingComponent], [key]: Math.max(0, Math.min(1, Number(e.target.value) || 0)) } }))} /></label>)}<button className="tme-tool-btn" onClick={() => { componentMappingStore.save(semanticAnalysis.template.id, componentMappings); setTemplateSaveMsg('Component mappings saved for this atlas layout.'); }}>Save component mappings</button></details>}
-                {(semanticAnalysis.template?.regions || []).some(region => region.polygon) && <details className="tme-collapsible"><summary>Protection layers</summary><select value={polygonSemantic} onChange={e => setPolygonSemantic(e.target.value)}>{semanticAnalysis.template.regions.filter(region => region.polygon).map(region => <option key={region.semantic} value={region.semantic}>{region.label || region.semantic.replace('-candidate', '')}</option>)}</select><button className={`tme-tool-btn ${polygonEdit ? 'active' : ''}`} onClick={() => setPolygonEdit(value => !value)}>{polygonEdit ? 'Finish polygon' : 'Edit polygon'}</button><div className="tme-tool-row"><button className="tme-tool-btn" onClick={addCustomPolygon}>New region</button>{customPolygons.some(item => item.semantic === polygonSemantic) && <button className="tme-tool-btn" onClick={removeCustomPolygon}>Remove region</button>}</div><div className="tme-polygon-layers">{semanticAnalysis.template.regions.filter(region => region.polygon).map(region => <label key={region.semantic}><input type="checkbox" checked={polygonVisibility[region.semantic] !== false} onChange={e => setPolygonVisibility(current => ({ ...current, [region.semantic]: e.target.checked }))} /><span style={{ background: '#1ebeff' }} />{region.label || region.semantic.replace('-candidate', '')}</label>)}</div>{polygonEdit && <span className="tme-polygon-hint">Drag a vertex to move it · drag inside the polygon to move the layer · click a line to add a vertex.</span>}<div className="tme-tool-row"><button className="tme-tool-btn" onClick={copyTemplateJson}>Copy JSON</button><button className="tme-tool-btn" onClick={pasteTemplateJson}>Paste JSON</button></div></details>}
+                {activeSemanticTemplate?.match?.textureType === 'skin-atlas' && <details className="tme-collapsible"><summary>Component mappings</summary><select value={mappingComponent} onChange={e => setMappingComponent(e.target.value)}>{Object.keys(componentMappings).map(name => <option key={name}>{name}</option>)}</select>{['x','y','width','height'].map(key => <label className="tme-field" key={key}>{key}<input type="number" min="0" max="1" step="0.005" value={componentMappings[mappingComponent]?.[key] ?? 0} onChange={e => setComponentMappings(current => ({ ...current, [mappingComponent]: { ...current[mappingComponent], [key]: Math.max(0, Math.min(1, Number(e.target.value) || 0)) } }))} /></label>)}<button className="tme-tool-btn" onClick={() => { componentMappingStore.save(activeSemanticTemplate.id, componentMappings); setTemplateSaveMsg('Component mappings saved for this atlas layout.'); }}>Save component mappings</button></details>}
+                {activeSemanticTemplate && (activeSemanticTemplate.regions || []).some(region => region.polygon) && <details className="tme-collapsible"><summary>Protection layers</summary><select value={polygonSemantic} onChange={e => setPolygonSemantic(e.target.value)}>{activeSemanticTemplate.regions.filter(region => region.polygon).map(region => <option key={region.semantic} value={region.semantic}>{region.label || region.semantic.replace('-candidate', '')}</option>)}</select><button className={`tme-tool-btn ${polygonEdit ? 'active' : ''}`} onClick={() => setPolygonEdit(value => !value)}>{polygonEdit ? 'Finish polygon' : 'Edit polygon'}</button><div className="tme-tool-row"><button className="tme-tool-btn" onClick={addCustomPolygon}>New region</button>{customPolygons.some(item => item.semantic === polygonSemantic) && <button className="tme-tool-btn" onClick={removeCustomPolygon}>Remove region</button>}</div><div className="tme-polygon-layers">{activeSemanticTemplate.regions.filter(region => region.polygon).map(region => <label key={region.semantic}><input type="checkbox" checked={polygonVisibility[region.semantic] !== false} onChange={e => setPolygonVisibility(current => ({ ...current, [region.semantic]: e.target.checked }))} /><span style={{ background: '#1ebeff' }} />{region.label || region.semantic.replace('-candidate', '')}</label>)}</div>{polygonEdit && <span className="tme-polygon-hint">Drag a vertex to move it · drag inside the polygon to move the layer · click a line to add a vertex.</span>}<div className="tme-tool-row"><button className="tme-tool-btn" onClick={copyTemplateJson}>Copy JSON</button><button className="tme-tool-btn" onClick={pasteTemplateJson}>Paste JSON</button></div></details>}
               </>}
-                {(semanticAnalysis?.template?.regions || []).some(region => region.polygon) && <button className="tme-tool-btn tme-save-protection" onClick={saveTemplateProtection}><Save size={14} /> Save protection/polygons</button>}
+                {activeSemanticTemplate && (activeSemanticTemplate.regions || []).some(region => region.polygon) && <button className="tme-tool-btn tme-save-protection" onClick={saveTemplateProtection}><Save size={14} /> Save protection/polygons</button>}
                 {templateSaveMsg && <div className="tme-template-ok">{templateSaveMsg}</div>}
             </aside>
             <div ref={canvasWrapRef} className="tme-canvas-wrap">
@@ -2357,11 +2667,11 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
                     </select>
                     <button className="tme-tool-btn" onClick={useSemanticMask}>Use suggested mask</button>
                   </>}
-                  {(semanticAnalysis.template?.regions || []).some(region => region.role === 'protected-detail' && region.polygon) && <>
-                    <select value={polygonSemantic} onChange={e => setPolygonSemantic(e.target.value)}>{semanticAnalysis.template.regions.filter(region => region.role === 'protected-detail' && region.polygon).map(region => <option key={region.semantic} value={region.semantic}>{region.label || region.semantic.replace('-candidate', '')}</option>)}</select>
+                  {activeSemanticTemplate && (activeSemanticTemplate.regions || []).some(region => region.role === 'protected-detail' && region.polygon) && <>
+                    <select value={polygonSemantic} onChange={e => setPolygonSemantic(e.target.value)}>{activeSemanticTemplate.regions.filter(region => region.role === 'protected-detail' && region.polygon).map(region => <option key={region.semantic} value={region.semantic}>{region.label || region.semantic.replace('-candidate', '')}</option>)}</select>
                     <button className={`tme-tool-btn ${polygonEdit ? 'active' : ''}`} onClick={() => setPolygonEdit(value => !value)}>{polygonEdit ? 'Finish polygon' : 'Edit polygon'}</button>
                     <div className="tme-tool-row"><button className="tme-tool-btn" onClick={addCustomPolygon}>New region</button>{customPolygons.some(item => item.semantic === polygonSemantic) && <button className="tme-tool-btn" onClick={removeCustomPolygon}>Remove region</button>}</div>
-                    <div className="tme-polygon-layers">{semanticAnalysis.template.regions.filter(region => region.role === 'protected-detail' && region.polygon).map(region => <label key={region.semantic}><input type="checkbox" checked={polygonVisibility[region.semantic] !== false} onChange={e => setPolygonVisibility(current => ({ ...current, [region.semantic]: e.target.checked }))} /><span style={{ background: region.color || '#00c8ff' }} />{region.label || region.semantic.replace('-candidate', '')}</label>)}</div>
+                    <div className="tme-polygon-layers">{activeSemanticTemplate.regions.filter(region => region.role === 'protected-detail' && region.polygon).map(region => <label key={region.semantic}><input type="checkbox" checked={polygonVisibility[region.semantic] !== false} onChange={e => setPolygonVisibility(current => ({ ...current, [region.semantic]: e.target.checked }))} /><span style={{ background: region.color || '#00c8ff' }} />{region.label || region.semantic.replace('-candidate', '')}</label>)}</div>
                     {customPolygons.some(item => item.semantic === polygonSemantic) && <><label className="tme-field">Region name<input value={customPolygons.find(item => item.semantic === polygonSemantic)?.label || ''} onChange={e => updateCustomPolygon('label', e.target.value)} /></label><label className="tme-field">Region colour<input type="color" value={customPolygons.find(item => item.semantic === polygonSemantic)?.color || '#00c8ff'} onChange={e => updateCustomPolygon('color', e.target.value)} /></label></>}
                     {polygonEdit && <span className="tme-polygon-hint">Click a vertex to drag it · click a line to add a vertex · Delete removes the selected vertex.</span>}
                     <div className="tme-tool-row"><button className="tme-tool-btn" onClick={copyTemplateJson}>Copy JSON</button><button className="tme-tool-btn" onClick={pasteTemplateJson}>Paste JSON</button></div>
@@ -2380,7 +2690,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
                 </button>
                 {(texturePartType === 'skin-atlas' || texturePartType === 'skin-extra' || texturePartType === 'face-group' || texturePartType === 'hair') && <button className={`tme-tool-btn ${tool === 'palette' ? 'active' : ''}`} onClick={() => choosePaletteBrushColor(paletteBrushColor)} title="Paint with a discrete palette tint while preserving local light and dark detail">Palette brush</button>}
                 <button className="tme-tool-btn" onClick={fillMask} title="Fill all editable, non-protected pixels with the target colour">Fill</button>
-                {semanticAnalysis?.template?.match?.textureType === 'skin-atlas' && <button className={`tme-tool-btn ${mappingEdit ? 'active' : ''}`} onClick={() => { setShowComponentMappings(true); setMappingEdit(value => !value); }} title="Drag the selected component rectangle on the canvas">Mappings</button>}
+                {activeSemanticTemplate?.match?.textureType === 'skin-atlas' && <button className={`tme-tool-btn ${mappingEdit ? 'active' : ''}`} onClick={() => { setShowComponentMappings(true); setMappingEdit(value => !value); }} title="Drag the selected component rectangle on the canvas">Mappings</button>}
                 <button className="tme-tool-btn" onClick={resetMask} title="Clear mask completely">
                   <RotateCcw size={14} /> Reset
                 </button>
@@ -2482,7 +2792,7 @@ export default function TextureMaskEditor({ dataPath, blpPath, outputPath = null
 
               {semanticAnalysis?.template && <label className="tme-field tme-checkbox">
                 <input type="checkbox" checked={saveAsTemplateCorrection} onChange={e => setSaveAsTemplateCorrection(e.target.checked)} />
-                Reuse protection for this template
+                Save protection for this texture
               </label>}
               <label className="tme-field tme-checkbox">
                 <input type="checkbox" checked={respectProtection} onChange={e => setRespectProtection(e.target.checked)} />
