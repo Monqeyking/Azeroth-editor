@@ -20,7 +20,9 @@ export default function SqlEditorPage() {
     setColumns([]);
     setRowCount(null);
     try {
-      const rows = await window.api.query(query, []);
+      const result = await window.azeroth.db.query(query, []);
+      if (!result.success) throw new Error(result.error);
+      const rows = result.data;
       if (Array.isArray(rows) && rows.length > 0) {
         setColumns(Object.keys(rows[0]));
         setResults(rows);

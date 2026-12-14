@@ -1,8 +1,40 @@
 # Azeroth Editor
 
-A desktop editor for AzerothCore (WotLK 3.3.5a) built with Electron + React.
+A Windows desktop editor for people who maintain **AzerothCore 3.3.5a** worlds.
+Edit a creature, check its vendor inventory and inspect the underlying MySQL rows in one workspace. For changes that span server tables and client files, open DBC records alongside the database tools.
 
----
+[Download the source preview](https://github.com/Monqeyking/Azeroth-editor/releases/tag/v0.1.0-alpha.1) · [Configure your server](#setup) · [Browse editors](#features) · [Report an issue](https://github.com/Monqeyking/Azeroth-editor/issues)
+
+## Quick start on Windows
+
+This preview ships as source. Extract the ZIP and open PowerShell in the folder containing `package.json`. Install Node.js 22 LTS, Python 3.11 and Visual Studio 2022 Build Tools with **Desktop development with C++** for the native modules.
+
+```powershell
+npm ci --legacy-peer-deps
+npm run rebuild
+npm run dev
+```
+
+Connect to a **local test database** first. Back up your database and DBC files before editing. The SQL editor sends queries directly to MySQL. Use a read-only account for exploration and leave **Remember credentials** off on shared machines.
+
+## A first walkthrough
+
+To check a range of custom NPCs, open **Tools → Database SQL**, paste the query below and press **Ctrl+Enter**. Replace the range with IDs from your world. An empty result means no entries matched.
+
+```sql
+SELECT entry, name, minlevel, maxlevel
+FROM creature_template
+WHERE entry BETWEEN 4000001 AND 4000006
+ORDER BY entry;
+```
+
+![Database SQL showing six example NPCs and their level ranges](screenshots/sql.png)
+
+Open **Settings** to point the editor at your own server executables and data folders. Configure SOAP only if you need live reloads.
+
+![Settings for local SOAP access and server executable paths](screenshots/settings.png)
+
+These screenshots show the built interface with a simulated connection and fictional records.
 
 ## Features
 
@@ -45,11 +77,11 @@ A desktop editor for AzerothCore (WotLK 3.3.5a) built with Electron + React.
 
 ### Prerequisites
 
-- Node.js 18+
+- Complete the [Windows quick start](#quick-start-on-windows)
 - AzerothCore running locally (WotLK 3.3.5a)
 - MySQL accessible on `localhost:3306`
 
-### 1. Enable SOAP in `worldserver.conf`
+### Optional live reload — enable SOAP in `worldserver.conf`
 
 ```ini
 SOAP.Enabled = 1
@@ -57,17 +89,7 @@ SOAP.IP      = 127.0.0.1
 SOAP.Port    = 7878
 ```
 
-### 2. Install & run
-
-```bash
-npm install --legacy-peer-deps
-npm run rebuild        # compiles node-pty and better-sqlite3 for Electron
-npm run dev
-```
-
-> **Note:** `node-pty` and `better-sqlite3` are native modules that must be compiled against the Electron version. Always run `npm run rebuild` after installing new native dependencies or upgrading Electron.
-
-### 3. Connect
+### Connect
 
 On launch, enter your MySQL credentials:
 - Host: `localhost`
@@ -76,7 +98,7 @@ On launch, enter your MySQL credentials:
 - Password: your password
 - Database: `acore_wotlk_world`
 
-### 4. Configure paths in Settings
+### Configure paths in Settings
 
 Choose paths that match your own client and server installation. The editor does not assume a particular drive or folder layout.
 
@@ -92,7 +114,7 @@ Choose paths that match your own client and server installation. The editor does
 
 Editor artwork sourced from the game client is read directly from its MPQ archives. Icon and talent-background PNG collections are therefore not bundled with the repository.
 
-### 5. SOAP credentials (optional but recommended)
+### Optional SOAP credentials
 
 In **Settings**, enter your GM account credentials. Used to send `.reload` commands to the live server after saving DBC or database changes.
 
@@ -104,7 +126,7 @@ In **Settings**, enter your GM account credentials. Used to send `.reload` comma
 npm run build
 ```
 
-Output will be in `dist-electron/`.
+On Windows, run this after the quick start. The NSIS installer is written to `dist-electron/`.
 
 ---
 
@@ -119,3 +141,12 @@ Output will be in `dist-electron/`.
 - **better-sqlite3** — in-memory SQLite for DBC-as-SQL querying
 - **Three.js / @react-three/fiber** — 3D terrain renderer
 - **Lucide React** — icons
+
+## Contributing
+
+Run `npm run test:textures` for the texture parser tests and `npx vite build` to check the renderer. For database changes, describe the table, test input and expected result on a disposable local database. Include your Windows version and AzerothCore revision in bug reports. Remove credentials, player data and private paths from logs and screenshots.
+
+## License and external data
+
+The maintainer’s original code is available under the [MIT License](LICENSE).
+Third-party code, artwork, maps, game data and trademarks remain subject to their respective owners’ terms. The MIT grant does not cover those materials. The source preview omits the fallback world maps. Configure your own client Data folder for map features. This is an independent community project.
